@@ -1,0 +1,396 @@
+Nota rápida: ejecuta ./setup.sh en Kali/Ubuntu (necesita sudo) y asegúrate de tener Tor activo para los módulos darkweb (service tor start).
+
+# MOSSINT
+**Multi-OSINT Scanner for Surface & Dark Web Intelligence**
+
+**Descripción**  
+MOSSINT es una herramienta modular en Python para realizar búsquedas OSINT en clearweb y darkweb (TOR). Pensada para ser instalable y publicar en GitHub. **No** incluye funcionalidades ofensivas — está orientada a recolección pública y análisis.
+
+**Estructura**
+
+
+MOSSINT/
+├── README.md
+├── setup.sh
+├── mossint.py
+├── requirements.txt
+├── modules/
+│ ├── clearweb/
+│ │ ├── hunter.py
+│ │ ├── emailrep.py
+│ │ └── whoisxmlapi.py
+│ └── darkweb/
+│ ├── ahmia.py
+│ ├── onionsearcher.py
+│ └── darkneturls.py
+└── utils/
+└── logger.py
+
+
+
+**Instalación (Kali / Ubuntu)**
+```bash
+chmod +x setup.sh
+./setup.sh
+
+
+# Ejemplo: buscar por email
+python3 mossint.py --target "victim@example.com" --type email
+
+# Ejemplo: dominio
+python3 mossint.py --target "example.com" --type domain
+
+# Ejemplo: ip
+python3 mossint.py --target "1.2.3.4" --type ip
+
+Licencia
+MIT
+
+
+---
+
+### `setup.sh`
+```bash
+#!/bin/bash
+set -e
+
+echo "[+] Actualizando sistema..."
+sudo apt update && sudo apt upgrade -y
+
+echo "[+] Instalando dependencias del sistema..."
+sudo apt install -y tor python3-pip jq curl
+
+echo "[+] Habilitando y arrancando Tor..."
+sudo systemctl enable tor || true
+sudo systemctl start tor
+
+echo "[+] Instalando dependencias Python..."
+pip3 install --upgrade pip
+pip3 install -r requirements.txt
+
+echo "[+] Instalación completada.
+Para ejecutar: python3 mossint.py --target <objetivo> --type <email|domain|ip>
+Asegúrate de que Tor esté corriendo para búsquedas en la darkweb (socks5h://127.0.0.1:9050)."
+
+
+
+
+requirements.txt
+requests
+beautifulsoup4
+dnspython
+python-whois
+emailrep
+stem
+requests[socks]
+tqdm
+
+mossint.py
+#!/usr/bin/env python3
+"""
+mossint.py - Entrypoint simple para MOSSINT
+"""
+import argparse
+from utils.logger import get_logger
+
+# import modules (clearweb + darkweb)
+from modules.clearweb import hunter, emailrep, whoisxmlapi
+from modules.darkweb import ahmia, onionsearcher, darkneturls
+
+logger = get_logger("mossint")
+
+def main():
+    parser = argparse.ArgumentParser(description="MOSSINT - Multi-OSINT Scanner")
+    parser.add_argument('--target', required=True, help="Objetivo (email, dominio, ip)")
+    parser.add_argument('--type', required=True, choices=['email', 'domain', 'ip'], help="Tipo de objetivo")
+    parser.add_argument('--tor', action='store_true', help="Forzar uso de Tor para módulos darkweb")
+    args = parser.parse_args()
+
+    logger.info(f"Objetivo: {args.target} | Tipo: {args.type}")
+
+    if args.type == 'email':
+        logger.info("==== CLEARWEB: Email reputation & enumeration ====")
+        try:
+            emailrep.search_emailrep(args.target)
+        except Exception as e:
+            logger.error(f"emailrep error: {e}")
+
+        try:
+            hunter.search_hunter(args.target)
+        except Exception as e:
+            logger.error(f"hunter error: {e}")
+
+    if args.type == 'domain':
+        logger.info("==== CLEARWEB: WHOIS + Certs ====")
+        try:
+            whoisxmlapi.do_whois(args.target)
+        except Exception as e:
+            logger.error(f"whois error: {e}")
+
+        logger.info("==== DARKWEB: buscar coincidencias en índices onion ====")
+        # Darkweb modules try via Tor (assumes Tor running)
+        try:
+            ahmia.search_ahmia(args.target, use_tor=args.tor)
+        except Exception as e:
+            logger.error(f"ahmia error: {e}")
+
+        try:
+            onionsearcher.search_onion_indexes(args.target, use_tor=args.tor)
+        except Exception as e:
+            logger.error(f"onionsearcher error: {e}")
+
+    if args.type == 'ip':
+        logger.info("==== CLEARWEB: consultas básicas para IP ====")
+        # Si quieres integrar Shodan/ Censys -> añadir API keys aquí (NO incluidas)
+        logger.info("Módulos ip pendientes: Shodan/Censys (añadir API keys)")
+
+if __name__ == "__main__":
+    main()
+
+utils/logger.py
+import logging
+import sys
+
+def get_logger(name="mossint"):
+    logger = logging.getLogger(name)
+    if not logger.handlers:
+        handler = logging.StreamHandler(sys.stdout)
+        fmt = logging.Formatter('[%(levelname)s] %(asctime)s - %(name)s - %(message)s','%Y-%m-%d %H:%M:%S')
+        handler.setFormatter(fmt)
+        logger.addHandler(handler)
+        logger.setLevel(logging.INFO)
+    return logger
+
+MÓDULOS CLEARWEB
+modules/clearweb/__init__.py
+# package
+
+modules/clearweb/hunter.py
+"""
+hunter.py - búsqueda simple de emails asociados a un dominio.
+Nota: Hunter.io tiene API (requiere API key). Aquí hay un fallback por scraping público de páginas que listan emails.
+No abuses de scraping; respeta robots.txt.
+"""
+import requests
+from urllib.parse import urlencode
+from bs4 import BeautifulSoup
+from utils.logger import get_logger
+
+logger = get_logger("hunter")
+
+# CONFIG: coloca tu API_KEY en una variable de entorno o archivo seguro
+HUNTER_API_KEY = None  # "TU_HUNTER_API_KEY"
+
+def search_hunter(target):
+    """
+    Si target contiene '@' -> email, sino dominio -> intentar hunter domain search via API
+    """
+    logger.info(f"Hunter: buscando {target}")
+    if HUNTER_API_KEY:
+        url = f"https://api.hunter.io/v2/domain-search?{urlencode({'domain': target, 'api_key': HUNTER_API_KEY})}"
+        resp = requests.get(url, timeout=15)
+        if resp.ok:
+            data = resp.json()
+            logger.info(f"Hunter API: {data.get('data', {}).get('emails', [])}")
+            return data
+        else:
+            logger.error(f"Hunter API error: {resp.status_code}")
+            return None
+    else:
+        # Fallback: buscar "contact site:domain"
+        try:
+            query = f"site:{target} contact OR contacto OR email"
+            google_search_url = f"https://www.google.com/search?q={requests.utils.requote_uri(query)}"
+            headers = {"User-Agent":"Mozilla/5.0"}
+            r = requests.get(google_search_url, headers=headers, timeout=10)
+            if r.ok:
+                soup = BeautifulSoup(r.text, "html.parser")
+                snippets = [s.get_text() for s in soup.find_all('span')]
+                logger.info("Snippets (parciales):")
+                for s in snippets[:8]:
+                    logger.info(s.strip())
+            else:
+                logger.error("Google fallback returned non-200")
+        except Exception as e:
+            logger.error(f"hunter fallback exception: {e}")
+
+modules/clearweb/emailrep.py
+"""
+emailrep.py - consulta a EmailRep (o fallback)
+Instala emailrep package o usa requests.
+"""
+import os
+import requests
+from utils.logger import get_logger
+
+logger = get_logger("emailrep")
+EMAILREP_API_KEY = os.environ.get("EMAILREP_API_KEY", None)
+
+def search_emailrep(email):
+    logger.info(f"EmailRep: buscando {email}")
+    if EMAILREP_API_KEY:
+        url = f"https://emailrep.io/{email}"
+        headers = {"Key": EMAILREP_API_KEY, "User-Agent":"mossint"}
+        r = requests.get(url, headers=headers, timeout=12)
+        if r.ok:
+            logger.info(r.json())
+            return r.json()
+        else:
+            logger.error(f"emailrep api error {r.status_code}")
+            return None
+    else:
+        # Fallback: simple SMTP check (no entrega)
+        domain = email.split("@")[-1]
+        logger.info(f"No API key: se muestra dominio => {domain}")
+        # Se podría implementar verificación MX con dnspython si hace falta
+        return {"domain": domain, "note": "No API key provided"}
+
+modules/clearweb/whoisxmlapi.py
+"""
+whoisxmlapi.py - WHOIS + DNS simple con python-whois y dnspython
+"""
+import whois
+import dns.resolver
+from utils.logger import get_logger
+
+logger = get_logger("whois")
+
+def do_whois(domain):
+    logger.info(f"WHOIS: {domain}")
+    try:
+        w = whois.whois(domain)
+        logger.info("WHOIS summary:")
+        for k in ['domain_name','registrar','creation_date','expiration_date','name_servers','emails']:
+            logger.info(f"{k}: {w.get(k)}")
+    except Exception as e:
+        logger.error(f"whois error: {e}")
+
+    # DNS: MX and A
+    try:
+        answers = dns.resolver.resolve(domain, 'MX')
+        mx = [r.exchange.to_text() for r in answers]
+        logger.info(f"MX: {mx}")
+    except Exception as e:
+        logger.info(f"No MX or resolver error: {e}")
+
+    try:
+        answers = dns.resolver.resolve(domain, 'A')
+        a = [r.address for r in answers]
+        logger.info(f"A: {a}")
+    except Exception as e:
+        logger.info(f"No A or resolver error: {e}")
+
+MÓDULOS DARKWEB (TOR)
+
+Todos los módulos usan Tor via socks5h://127.0.0.1:9050. Asegúrate tor corriendo. No incluyo scraping masivo; son ejemplos mínimos.
+
+modules/darkweb/__init__.py
+# package
+
+modules/darkweb/ahmia.py
+"""
+ahmia.py - búsqueda simple vía Ahmia (front-end público) usando Tor.
+Ahmia indexa onion sites; su web pública permite búsquedas.
+"""
+import requests
+from bs4 import BeautifulSoup
+from utils.logger import get_logger
+
+logger = get_logger("ahmia")
+TOR_SOCKS = "socks5h://127.0.0.1:9050"
+
+def search_ahmia(query, use_tor=True):
+    logger.info(f"Ahmia: buscando {query} (use_tor={use_tor})")
+    session = requests.Session()
+    if use_tor:
+        session.proxies = {"http": TOR_SOCKS, "https": TOR_SOCKS}
+    try:
+        url = f"https://ahmia.fi/search/?q={requests.utils.requote_uri(query)}"
+        r = session.get(url, timeout=20, headers={"User-Agent":"mossint"})
+        if r.ok:
+            soup = BeautifulSoup(r.text, "html.parser")
+            results = []
+            for item in soup.select(".search-result"):
+                title = item.select_one(".result-title")
+                link = item.select_one("a")
+                snippet = item.select_one(".result-snippet")
+                results.append({
+                    "title": title.get_text(strip=True) if title else None,
+                    "link": link['href'] if link else None,
+                    "snippet": snippet.get_text(strip=True) if snippet else None
+                })
+            logger.info(f"Ahmia results (top 5): {results[:5]}")
+            return results
+        else:
+            logger.error(f"Ahmia HTTP {r.status_code}")
+            return None
+    except Exception as e:
+        logger.error(f"Ahmia error: {e}")
+        return None
+
+modules/darkweb/onionsearcher.py
+"""
+onionsearcher.py - intento de búsqueda contra índices onion alternativos (lista local + consultas)
+Este módulo es intencionalmente sencillo: carga una lista local y busca términos.
+"""
+import os
+from utils.logger import get_logger
+
+logger = get_logger("onionsearcher")
+
+BASE_DIR = os.path.dirname(__file__)
+ONION_LIST = os.path.join(BASE_DIR, "known_onions.txt")
+
+def search_onion_indexes(query, use_tor=True):
+    logger.info(f"OnionSearcher: buscar '{query}' en listas locales")
+    try:
+        if not os.path.exists(ONION_LIST):
+            logger.info("No hay lista de onions (known_onions.txt). Crea el archivo con .onion hosts a revisar.")
+            return []
+        hits = []
+        with open(ONION_LIST, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line: continue
+                if query.lower() in line.lower():
+                    hits.append(line)
+        logger.info(f"Hits locales: {hits[:10]}")
+        return hits
+    except Exception as e:
+        logger.error(f"onionsearcher error: {e}")
+        return []
+
+
+Incluye opcionalmente modules/darkweb/known_onions.txt en tu repo privado (gitignored si contiene datos sensibles).
+
+modules/darkweb/darkneturls.py
+"""
+darkneturls.py - manejo sencillo de listas de URLs onion y verificación básica.
+"""
+import requests
+from utils.logger import get_logger
+
+logger = get_logger("darkneturls")
+TOR_SOCKS = "socks5h://127.0.0.1:9050"
+
+def check_onion(url, use_tor=True, timeout=15):
+    logger.info(f"Comprobando onion: {url}")
+    session = requests.Session()
+    if use_tor:
+        session.proxies = {"http": TOR_SOCKS, "https": TOR_SOCKS}
+    try:
+        r = session.get(url, timeout=timeout, headers={"User-Agent":"mossint"})
+        logger.info(f"{url} -> HTTP {r.status_code}")
+        return r.status_code
+    except Exception as e:
+        logger.error(f"Error comprobando onion {e}")
+        return None
+
+ARCHIVOS ADICIONALES / SUGERENCIAS
+
+modules/darkweb/known_onions.txt (gitignore en production)
+
+.env.example con variables HUNTER_API_KEY, EMAILREP_API_KEY, SHODAN_API_KEY (no subir .env real)
+
+
+
